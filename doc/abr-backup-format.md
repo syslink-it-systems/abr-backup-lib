@@ -218,6 +218,7 @@ The tools therefore decrypt the first chunk up front and refuse a key that fails
 | `chunk_crc32c` | Stored chunk bytes | On every chunk read, and on `verify`, which does not decrypt |
 | GCM tag | Chunk ciphertext, for authenticity | On every decrypt |
 | Zstd size check | The decompressed length must equal `orig_length` | On every decompress |
+| Raw size check | Without compression, the stored length, less the tag of an encrypted chunk, must equal `orig_length` | On every read of a chunk |
 
 All checksums are CRC32C (Castagnoli).
 Readers check every one of them; a stored `0` is checked like any other value, never read as "not recorded".

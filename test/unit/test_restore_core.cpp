@@ -185,6 +185,50 @@ namespace
         EXPECT_TRUE(cerr.contains("refers to data file 1")) << cerr.text();
     }
 
+    // Both counts are more than the file holds; the second one's size also wraps around to one record in 32 bits.
+    TEST_F(RestoreCoreTest, OpenRefusesACountOfRecordsTheFileIsTooShortFor)
+    {
+        for (const uint32_t count : { uint32_t(1) << 26, (uint32_t(1) << 27) + 1, UINT32_MAX }) {
+            buildDefaultBackup();
+            patchHeader<uint32_t>(offsetof(Abr::IndexHeader, index_count), count);
+            resealHeader();
+
+            ut::CerrCapture cerr;
+            EXPECT_FALSE(newRestore()->open(kPath, kName)) << count;
+            EXPECT_TRUE(cerr.contains("Invalid number of index records")) << cerr.text();
+            repo.files.clear();
+        }
+    }
+
+    TEST_F(RestoreCoreTest, OpenRefusesARecordWhoseEndWrapsAround)
+    {
+        buildDefaultBackup();
+        rewriteRecord(1, [](Abr::IndexRecord &record) { record.orig_offset = UINT64_MAX - 0xfff; });
+
+        EXPECT_FALSE(newRestore()->open(kPath, kName));
+    }
+
+    // An uncompressed chunk that is shorter than its record says must not be read past its end.
+    TEST_F(RestoreCoreTest, LoadRefusesAnUncompressedChunkOfAnotherSizeThanItsRecord)
+    {
+        for (const bool encrypted : { false, true }) {
+            auto info = ut::defaultInfo();
+            info.compression = 0;
+            info.encryption = encrypted ? 1 : 0;
+            const std::string key = encrypted ? "key" : "";
+            writeBackup(info, { { 0, ut::patternBuffer(0x1000, 0x1000, 'A') } }, key);
+            rewriteRecord(0, [](Abr::IndexRecord &record) { record.orig_length = 0x10000; });
+
+            auto restore = newRestore();
+            ASSERT_TRUE(restore->open(kPath, kName, key));
+            std::vector<char> data(0x10000);
+            EXPECT_FALSE(restore->loadDataRange(0, data.data(), 0x10000, 0)) << encrypted;
+            EXPECT_FALSE(restore->loadDataRange(0, data.data(), 0x1000, 0x8000)) << encrypted;
+            restore->close();
+            repo.files.clear();
+        }
+    }
+
     TEST_F(RestoreCoreTest, OpenFailsWhenAnIndexRecordIsCorrupted)
     {
         buildDefaultBackup();

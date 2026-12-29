@@ -41,6 +41,9 @@ static const int g_opensslReadsNoConfiguration = OPENSSL_init_crypto(OPENSSL_INI
 // bytes, so each chunk of a backup gets its own nonce under the backup's own key.
 static const int kGcmNonceLength = 12;
 
+// Indexes up to this size are read without asking first whether the file is long enough
+static const uint64_t kProbedIndexSize = 16 * 1024 * 1024;
+
 static void makeChunkNonce(const uint8_t iv[16], uint64_t offset, uint8_t nonce[kGcmNonceLength])
 {
     memcpy(nonce, iv, kGcmNonceLength);
@@ -879,7 +882,20 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
     m_name = name;
    
     m_numIndexRecords = indexHeader.index_count;
-    uint32_t indexSize = m_numIndexRecords * Abr::INDEX_FILE_RECORD_SIZE;
+    const uint64_t indexBytes = uint64_t(m_numIndexRecords) * Abr::INDEX_FILE_RECORD_SIZE;
+
+    // The count comes from the file, and the records are read in one call that takes a 32-bit length. A count whose
+    // size does not fit, or that the file is too short for, is refused before memory is taken for it: a damaged or
+    // forged header could ask for 128 GB otherwise.
+    char last = 0;
+    if (indexBytes > UINT32_MAX ||
+        (indexBytes > kProbedIndexSize && !readFile(hIndexFile, &last, indexHeader.index_offset + indexBytes - 1, 1))) {
+        std::cerr << "Invalid number of index records " << m_numIndexRecords << " in file " << indexPath << std::endl;
+        m_numIndexRecords = 0;
+        closeFile(hIndexFile);
+        return false;
+    }
+    const uint32_t indexSize = static_cast<uint32_t>(indexBytes);
 
     // Read indexes. A backup that stored nothing - an image without any data, or
     // a no-change incremental - has none of them, and is a valid backup with an
@@ -923,6 +939,14 @@ bool Abr::RestoreCore::open(const std::string &path, const std::string &name, co
             std::cerr << "Index record " << i << " in file " << indexPath << " refers to data file "
                       << static_cast<unsigned>(m_pIndexRecords[i].file_id)
                       << ", only single data file backups are supported" << std::endl;
+            delete[] m_pIndexRecords;
+            m_pIndexRecords = nullptr;
+            return false;
+        }
+
+        // Readers add the two up to find where a chunk ends.
+        if (m_pIndexRecords[i].orig_offset > UINT64_MAX - m_pIndexRecords[i].orig_length) {
+            std::cerr << "Index record " << i << " in file " << indexPath << " lies outside any image" << std::endl;
             delete[] m_pIndexRecords;
             m_pIndexRecords = nullptr;
             return false;
@@ -1096,6 +1120,12 @@ bool Abr::RestoreCore::loadDataRange(uint32_t rangeIndex, void *pDataBuf, uint32
     }
 
     if (m_info.compression == 0) {
+        // Without compression the stored chunk is the original one. A record that says otherwise is damaged or
+        // forged, and copying by it would read past the end of the chunk, into other memory of the process.
+        if (static_cast<uint32_t>(bufLen) != record.orig_length) {
+            std::cerr << "Stored size mismatch for restored chunk " << rangeIndex << "!" << std::endl;
+            return false;
+        }
         memcpy(pDataBuf, payloadPtr + offset, length);
         return true;
     }
